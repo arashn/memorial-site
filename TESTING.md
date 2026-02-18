@@ -41,8 +41,8 @@ Expected:
 In browser, open `/en/submit.html` and click submit without completing Turnstile.
 
 Expected:
-- UI message asking to complete anti-bot check.
-- No successful submission.
+- If Turnstile script is loaded: UI message asks to complete anti-bot check.
+- If Turnstile script is blocked/unreachable: fallback anti-bot challenge path is used.
 
 ## 4) Happy-Path Submission
 1. Open submit page.
@@ -126,3 +126,96 @@ Expected:
   - Drift between `public/keys/public-keyset.json` and Worker `PUBLIC_KEYSET_JSON`.
 - No data in R2:
   - Wrong `SUBMISSIONS_BUCKET` binding or deploy target mismatch.
+
+## 12) VPN Failure-Injection Matrix (Original vs Current)
+Goal:
+- Reproduce scenarios where the original design failed under VPN/censorship conditions.
+- Verify current implementation behavior is improved.
+
+Preconditions:
+- `CURRENT` = current deployed code.
+- `ORIGINAL` = baseline before VPN/censorship resilience phases (Turnstile hard dependency, IP-only limiter, external CDN dependency).
+- Use one normal network and at least 2 VPN exits.
+
+### 12.1 Turnstile Unreachable (Original hard-fail)
+Steps:
+1. Open `/en/submit.html` in browser.
+2. In DevTools, block URL pattern:
+   - `https://challenges.cloudflare.com/*`
+3. Fill and submit form.
+
+Expected:
+- `ORIGINAL`: submission fails (anti-bot cannot complete).
+- `CURRENT`: submission can proceed via fallback challenge path and may succeed with `202`.
+
+Record:
+- UI status text, `POST /api/v1/submissions` status, and error payload.
+
+### 12.2 Shared VPN Exit Saturation (Original IP-only limiter pain)
+Steps:
+1. Connect multiple clients/browsers through the same VPN exit.
+2. Submit rapidly from each client within the same minute.
+
+Expected:
+- `ORIGINAL`: broad `429` spikes affecting legitimate users behind same exit IP.
+- `CURRENT`: fewer collateral `429` due to composite limiter (IP + fingerprint + risk tier).
+
+Record:
+- Count of `202` vs `429`.
+- `retry-after` headers.
+
+### 12.3 Third-Party CDN Block (Original FA dependency failure)
+Steps:
+1. Open `/fa/submit.html`.
+2. Block URL pattern:
+   - `https://unpkg.com/*`
+3. Reload page and test form/date UX.
+
+Expected:
+- `ORIGINAL`: FA page features degrade/break due to external dependency.
+- `CURRENT`: no impact from `unpkg` blocking (assets are self-hosted).
+
+Record:
+- Console/network errors and date input behavior.
+
+### 12.4 VPN Exit Rotation
+Steps:
+1. Submit test forms while switching VPN country/server every attempt.
+2. Repeat for at least 10 attempts.
+
+Expected:
+- `ORIGINAL`: unstable submit success due to anti-bot/path fragility.
+- `CURRENT`: improved completion from fallback + tiered handling.
+
+Record:
+- Per-attempt status code and completion ratio.
+
+### 12.5 Tor/Noisy Egress Path
+Steps:
+1. Submit from Tor or noisy shared egress.
+2. Repeat small burst of attempts.
+
+Expected:
+- `ORIGINAL`: likely frequent hard failures or broad rate-limit effects.
+- `CURRENT`: higher challenge/risk responses, but legitimate submits should still be possible at controlled rate.
+
+Record:
+- `202`, `401 anti_bot_failed`, `429 rate_limited`, `403 risk_denied`.
+
+### 12.6 Metrics Validation (Optional but Recommended)
+After running scenarios, query admin metrics endpoint:
+
+```bash
+curl -sS "https://YOUR_DOMAIN/api/v1/admin/metrics?minutes=120&include_series=true" \
+  -H "Authorization: Bearer <ADMIN_METRICS_TOKEN>"
+```
+
+Check for expected spikes in:
+- `breakdown.reasons.anti_bot_failed`
+- `breakdown.reasons.rate_limited`
+- `breakdown.events.submission_blocked`
+- `breakdown.methods.fallback`
+
+Pass criteria:
+- Scenarios that previously hard-failed are reproducible in `ORIGINAL`.
+- In `CURRENT`, submit success is improved under blocked Turnstile and shared VPN egress while abuse controls remain active.
