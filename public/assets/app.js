@@ -5,6 +5,7 @@ const FORM_VERSION = "2026-01-01";
 const ENC_ALG = "x25519-aes-256-gcm-v1";
 const KEYSET_URL = "/keys/public-keyset.json";
 const STATS_URL = "/api/v1/stats";
+const CHALLENGE_URL = "/api/v1/challenge";
 const MIN_PUBLIC_SUBMISSION_COUNT = 5000;
 
 const form = document.getElementById("submission-form");
@@ -14,6 +15,8 @@ const locale = getLocaleFromPath();
 let messages = {
   submit_rejected: "Submission rejected: check required fields and length limits.",
   complete_turnstile: "Complete the anti-bot check and try again.",
+  solving_challenge: "Completing anti-bot verification. Please wait...",
+  anti_bot_failed: "Anti-bot verification failed. Please try again.",
   submit_accepted: "Submission accepted and queued for review.",
   too_many_requests: "Too many requests. Please wait and try again.",
   submit_failed: "Submission failed. Please try again later.",
@@ -31,6 +34,60 @@ function getTurnstileToken() {
   if (!window.turnstile) return "";
   const response = window.turnstile.getResponse();
   return typeof response === "string" ? response : "";
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return toHex(new Uint8Array(digest));
+}
+
+function randomNonce() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function countLeadingZeroBitsFromHex(hexDigest) {
+  let bits = 0;
+  for (let i = 0; i < hexDigest.length; i += 1) {
+    const nibble = Number.parseInt(hexDigest[i], 16);
+    if (nibble === 0) {
+      bits += 4;
+      continue;
+    }
+    if (nibble < 2) return bits + 3;
+    if (nibble < 4) return bits + 2;
+    if (nibble < 8) return bits + 1;
+    return bits;
+  }
+  return bits;
+}
+
+async function loadChallenge() {
+  const res = await fetch(CHALLENGE_URL, { cache: "no-store" });
+  if (!res.ok) throw new Error("challenge_unavailable");
+  const data = await res.json();
+  if (!data || typeof data !== "object") throw new Error("challenge_invalid");
+  if (typeof data.challenge_token !== "string" || !data.challenge_token) throw new Error("challenge_invalid");
+  const bits = Number(data.difficulty_bits);
+  if (!Number.isInteger(bits) || bits < 12 || bits > 22) throw new Error("challenge_invalid");
+  return { token: data.challenge_token, bits };
+}
+
+async function solveChallenge(token, bits) {
+  const maxAttempts = 300000;
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const nonce = randomNonce();
+    const digest = await sha256Hex(`${token}:${nonce}`);
+    if (countLeadingZeroBitsFromHex(digest) >= bits) return nonce;
+    if (i > 0 && i % 500 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+  throw new Error("challenge_failed");
 }
 
 function normalizeText(value, maxLen) {
@@ -332,9 +389,17 @@ form?.addEventListener("submit", async (event) => {
     }
 
     const turnstileToken = getTurnstileToken();
-    if (!turnstileToken) {
+    let challengeToken = "";
+    let powNonce = "";
+    if (!turnstileToken && window.turnstile) {
       setStatus(messages.complete_turnstile);
       return;
+    }
+    if (!turnstileToken) {
+      setStatus(messages.solving_challenge);
+      const challenge = await loadChallenge();
+      challengeToken = challenge.token;
+      powNonce = await solveChallenge(challengeToken, challenge.bits);
     }
 
     const { keyId, keyB64 } = await loadKeyset();
@@ -346,6 +411,8 @@ form?.addEventListener("submit", async (event) => {
       enc_alg: ENC_ALG,
       key_id: keyId,
       turnstile_token: turnstileToken,
+      challenge_token: challengeToken,
+      pow_nonce: powNonce,
       client_ts: new Date().toISOString(),
       honeypot: form.website.value || ""
     };
@@ -368,10 +435,17 @@ form?.addEventListener("submit", async (event) => {
       return;
     }
 
+    if (res.status === 401) {
+      setStatus(messages.anti_bot_failed);
+      return;
+    }
+
     setStatus(messages.submit_failed);
   } catch (error) {
     if (error instanceof Error && /subtle_unavailable|invalid_recipient_key_length|NotSupportedError|OperationError/i.test(error.message)) {
       setStatus(messages.encryption_unavailable);
+    } else if (error instanceof Error && /challenge_/i.test(error.message)) {
+      setStatus(messages.anti_bot_failed);
     } else {
       setStatus(messages.submit_failed);
     }
