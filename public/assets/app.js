@@ -5,7 +5,7 @@ const FORM_VERSION = "2026-01-01";
 const ENC_ALG = "x25519-aes-256-gcm-v1";
 const KEYSET_URL = "/keys/public-keyset.json";
 const STATS_URL = "/api/v1/stats";
-const MIN_PUBLIC_SUBMISSION_COUNT = 2000;
+const MIN_PUBLIC_SUBMISSION_COUNT = 5000;
 
 const form = document.getElementById("submission-form");
 const statusEl = document.getElementById("status");
